@@ -39,6 +39,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/update-radius.sh --ci
 
+      # Source and Go module outputs are fixed-output paths shared by every platform,
+      # so the arm64 and Darwin PR checks substitute them instead of downloading again.
+      - name: Upload build inputs to Cachix
+        if: steps.check.outputs.should_update == 'true'
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          nix build --no-link --print-out-paths \
+            .#rad-unwrapped.src .#rad-unwrapped.goModules \
+            .#rad-rc-unwrapped.src .#rad-rc-unwrapped.goModules |
+            cachix push itpropro
+
       - name: Open update pull request
         if: steps.check.outputs.should_update == 'true'
         env:

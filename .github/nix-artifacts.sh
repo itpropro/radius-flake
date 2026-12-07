@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+current_system() {
+  nix eval --impure --raw --expr builtins.currentSystem
+}
+
 roots() {
-  local system checks packages
-  system="$(nix eval --impure --raw --expr builtins.currentSystem)"
+  local system="${1:-}" checks packages
+  [[ -n "$system" ]] || system="$(current_system)"
   checks="$(nix eval --json ".#checks.$system" --apply 'checks: builtins.map (check: check.outPath) (builtins.attrValues checks)')"
   packages="$(nix eval --json ".#packages.$system" --apply 'packages: builtins.map (name: (builtins.getAttr name packages).outPath) [ "rad" "rad-rc" "bicep" ]')"
   printf '%s\n' "$checks" "$packages" | jq -sr 'add | unique | .[]'
@@ -12,7 +16,7 @@ roots() {
 build_outputs() {
   local system names name
   local installables=( .#rad .#rad-rc .#bicep )
-  system="$(nix eval --impure --raw --expr builtins.currentSystem)"
+  system="$(current_system)"
   names="$(nix eval --json ".#checks.$system" --apply builtins.attrNames | jq -r '.[]')"
   while IFS= read -r name; do installables+=(".#checks.$system.$name"); done <<< "$names"
   nix build --no-link --print-out-paths "${installables[@]}"
@@ -56,7 +60,7 @@ resolve() {
 export_outputs() {
   local system closure path
   local paths=() closure_paths=()
-  system="$(nix eval --impure --raw --expr builtins.currentSystem)"
+  system="$(current_system)"
   mkdir -p "$RUNNER_TEMP/nix-artifact"
   roots > "$RUNNER_TEMP/nix-artifact-roots"
   while IFS= read -r path; do paths+=("$path"); done < "$RUNNER_TEMP/nix-artifact-roots"
@@ -66,13 +70,29 @@ export_outputs() {
   printf 'artifact-name=nix-%s-%s-%s\n' "$system" "$(git rev-parse HEAD)" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 }
 
+# Imports every downloaded nix-<system>-<commit>-<attempt> artifact and prints its system.
 import_outputs() {
-  local path
+  local artifact name system path count=0
   local paths=()
-  gzip --decompress --stdout "$RUNNER_TEMP/nix-artifact/store.nar.gz" | nix-store --import
-  roots > "$RUNNER_TEMP/nix-artifact-roots"
-  while IFS= read -r path; do paths+=("$path"); done < "$RUNNER_TEMP/nix-artifact-roots"
-  nix-store --check-validity "${paths[@]}"
+  for artifact in "$RUNNER_TEMP"/nix-imports/nix-*/store.nar.gz; do
+    [[ -f "$artifact" ]] || continue
+    name="$(basename "$(dirname "$artifact")")"
+    if [[ ! "$name" =~ ^nix-(.+)-[0-9a-f]{40}-[0-9]+$ ]]; then
+      echo "Unexpected artifact name: $name" >&2
+      exit 1
+    fi
+    system="${BASH_REMATCH[1]}"
+    gzip --decompress --stdout "$artifact" | nix-store --import >/dev/null
+    paths=()
+    while IFS= read -r path; do paths+=("$path"); done < <(roots "$system")
+    nix-store --check-validity "${paths[@]}"
+    printf '%s\n' "$system"
+    count=$((count + 1))
+  done
+  if (( count == 0 )); then
+    echo 'No tested Nix outputs were downloaded.' >&2
+    exit 1
+  fi
 }
 
 case "${1:-}" in
@@ -80,6 +100,6 @@ case "${1:-}" in
   resolve) resolve ;;
   export) export_outputs ;;
   import) import_outputs ;;
-  roots) roots ;;
-  *) echo 'Usage: nix-artifacts.sh {build|resolve|export|import|roots}' >&2; exit 1 ;;
+  roots) roots "${2:-}" ;;
+  *) echo 'Usage: nix-artifacts.sh {build|resolve|export|import|roots [system]}' >&2; exit 1 ;;
 esac
